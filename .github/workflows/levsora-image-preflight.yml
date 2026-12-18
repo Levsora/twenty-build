@@ -1,0 +1,197 @@
+# DRAFT - NOT COMMITTED, NEVER RUN. Intended repo: Levsora/twenty-build (public).
+# Intended path there: .github/workflows/levsora-image-preflight.yml
+#
+# BUILD-ONLY PREFLIGHT. No OIDC, no secrets, no environment, no registry login, no push,
+# no deployment. It builds the same production target ("twenty") from the same pinned
+# Levsora/twenty commit and APP_VERSION as the planned production build, so that we can
+# measure, before any registry or cloud access exists:
+#   1. whether the build fits the hosted runner's disk (sampled every 15s), and
+#   2. what the Lingui extract/compile steps produce for the server, email and front catalogs.
+# The image stays in the runner's ephemeral BuildKit store and is discarded with the runner.
+#
+# Everything this job prints is PUBLIC (public repo). It handles only public source.
+
+name: Levsora image preflight (build only, manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full 40-character commit SHA on Levsora/twenty main to build
+        required: true
+        type: string
+        default: 90fa92607ca912543ac1f1968c311fee78e82c98
+      app_version:
+        description: APP_VERSION build arg (valid semver), same as the production build
+        required: true
+        type: string
+        default: 2.75.0-levsora.45+90fa926
+
+permissions: {}
+
+concurrency:
+  group: levsora-image-preflight
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Build-only preflight (linux/amd64, target twenty)
+    if: github.repository == 'Levsora/twenty-build' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read   # read-only token; used for the public compare API call only
+    env:
+      SOURCE_REPOSITORY: Levsora/twenty   # fixed; deliberately not an input
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      APP_VERSION: ${{ inputs.app_version }}
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+      DOCKERFILE: source/packages/twenty-docker/twenty/Dockerfile
+    steps:
+      # Fail closed FIRST: later steps delete preinstalled toolchains and prune Docker images,
+      # which must never happen on a self-hosted machine. RUNNER_ENVIRONMENT is set by the
+      # runner to "github-hosted" or "self-hosted"; anything else (including unset) stops here.
+      - name: Require a GitHub-hosted runner
+        run: |
+          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "::error::Refusing to run: RUNNER_ENVIRONMENT='${RUNNER_ENVIRONMENT:-unset}', expected 'github-hosted'"
+            exit 1
+          fi
+          echo "Runner environment: ${RUNNER_ENVIRONMENT} (${RUNNER_NAME:-unknown})"
+
+      - name: Validate inputs and source ancestry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::source_sha must be a full SHA"; exit 1; }
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
+          [[ "$APP_VERSION" =~ $semver ]] || { echo "::error::app_version is not valid semver"; exit 1; }
+          status=$(gh api "repos/${SOURCE_REPOSITORY}/compare/main...${SOURCE_SHA}" --jq .status)
+          case "$status" in identical|behind) ;; *) echo "::error::not on ${SOURCE_REPOSITORY} main (${status})"; exit 1 ;; esac
+          echo "SHORT_SHA=${SOURCE_SHA:0:7}" >> "$GITHUB_ENV"
+
+      - name: Record runner resources (before cleanup)
+        run: |
+          nproc; free -h; df -h / /mnt 2>/dev/null || df -h /
+          df -B1M --output=avail / | tail -1 | tee "$RUNNER_TEMP/avail-before-cleanup-mb"
+
+      # Same cleanup as the production workflow, so the measurement is comparable.
+      - name: Free unused preinstalled toolchains
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          df -h /
+          df -B1M --output=avail / | tail -1 | tee "$RUNNER_TEMP/avail-after-cleanup-mb"
+
+      - name: Check out pinned source from Levsora/twenty
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checkout
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git remote get-url origin | grep -qE "github\.com[/:]${SOURCE_REPOSITORY}(\.git)?$"
+          du -sh . ; df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Start disk sampler (every 15s)
+        run: |
+          # shellcheck disable=SC2016  # single quotes intentional: expanded by the inner bash
+          nohup bash -c 'while true; do echo "$(date -u +%H:%M:%S) $(df -B1M --output=avail / | tail -1)"; sleep 15; done' \
+            > "$RUNNER_TEMP/disk-samples.txt" 2>&1 &
+          echo $! > "$RUNNER_TEMP/sampler.pid"
+
+      # Unmodified production Dockerfile and target. Output is an image kept only in the
+      # ephemeral BuildKit store (push=false), so layers are exported like a real build but
+      # nothing leaves the runner.
+      - name: Build production target (no push)
+        id: build
+        run: |
+          set -o pipefail
+          docker buildx build \
+            --progress=plain \
+            --platform linux/amd64 \
+            --file "$DOCKERFILE" \
+            --target twenty \
+            --build-arg "APP_VERSION=${APP_VERSION}" \
+            --provenance=false --sbom=false \
+            --label "org.opencontainers.image.revision=${SOURCE_SHA}" \
+            --label "org.opencontainers.image.version=${APP_VERSION}" \
+            --output "type=image,name=levsora/twenty-preflight:${SHORT_SHA},push=false" \
+            source 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Second, cache-hit-only build: a derived copy of the Dockerfile with one extra
+      # scratch stage that copies just the catalog directories out of the production stages.
+      # The production Dockerfile itself is not modified.
+      - name: Export catalogs from the production build stages
+        if: steps.build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cp "$DOCKERFILE" "$RUNNER_TEMP/Dockerfile.catalogs"
+          cat >> "$RUNNER_TEMP/Dockerfile.catalogs" <<'EOF'
+
+          FROM scratch AS levsora-catalogs
+          COPY --from=twenty-server-build /app/packages/twenty-server/src/engine/core-modules/i18n/locales /server
+          COPY --from=twenty-server-build /app/packages/twenty-emails/src/locales /emails
+          COPY --from=twenty-front-build /app/packages/twenty-front/src/locales /front
+          EOF
+          docker buildx build --progress=plain --platform linux/amd64 \
+            --file "$RUNNER_TEMP/Dockerfile.catalogs" --target levsora-catalogs \
+            --build-arg "APP_VERSION=${APP_VERSION}" \
+            --output "type=local,dest=$RUNNER_TEMP/catalogs" source
+
+      - name: Compare built catalogs with committed catalogs
+        if: steps.build.outcome == 'success'
+        run: |
+          set -uo pipefail
+          declare -A committed=(
+            [server]=source/packages/twenty-server/src/engine/core-modules/i18n/locales
+            [emails]=source/packages/twenty-emails/src/locales
+            [front]=source/packages/twenty-front/src/locales
+          )
+          for p in server emails front; do
+            built="$RUNNER_TEMP/catalogs/$p"; repo="${committed[$p]}"
+            echo "=== $p"
+            for f in "$built/en.po" "$built/generated/en.ts"; do
+              rel="${f#"$RUNNER_TEMP"/catalogs/}"
+              if [ -s "$f" ]; then echo "present: $rel ($(wc -c < "$f") bytes)"; else echo "::warning::MISSING or empty: $rel"; fi
+            done
+            echo "msgid count en.po  committed=$(grep -c '^msgid ' "$repo/en.po" 2>/dev/null || echo NA)  built=$(grep -c '^msgid ' "$built/en.po" 2>/dev/null || echo NA)"
+            echo "locale .po files   committed=$(find "$repo" -maxdepth 1 -name '*.po' 2>/dev/null | wc -l)  built=$(find "$built" -maxdepth 1 -name '*.po' 2>/dev/null | wc -l)"
+            echo "files differing from committed (top 20):"
+            diff -rq "$repo" "$built" 2>/dev/null | head -n 20 || true
+          done | tee "$RUNNER_TEMP/catalog-report.txt"
+
+      - name: Stop disk sampler and summarize
+        if: always()
+        run: |
+          kill "$(cat "$RUNNER_TEMP/sampler.pid")" 2>/dev/null || true
+          min=$(awk '{print $2}' "$RUNNER_TEMP/disk-samples.txt" | sort -n | head -1)
+          {
+            echo "### Levsora Twenty preflight (build only; nothing pushed or deployed)"
+            echo "- Source: \`${SOURCE_REPOSITORY}@${SOURCE_SHA}\`, APP_VERSION \`${APP_VERSION}\`"
+            echo "- Build outcome: \`${{ steps.build.outcome }}\`"
+            echo "- Free disk before cleanup: $(cat "$RUNNER_TEMP/avail-before-cleanup-mb" 2>/dev/null) MB; after cleanup: $(cat "$RUNNER_TEMP/avail-after-cleanup-mb" 2>/dev/null) MB"
+            echo "- **Minimum free disk during build: ${min:-unknown} MB** (15 s samples; short spikes can be missed)"
+            echo "- Free disk now: $(df -B1M --output=avail / | tail -1) MB"
+            echo
+            echo "#### Lingui / catalog lines from the build log"
+            echo '```'
+            grep -inE 'lingui|catalog|missing|compil(e|ing).*(error|fail)|error' "$RUNNER_TEMP/build.log" 2>/dev/null | cut -c1-200 | sort -u | head -n 80
+            echo '```'
+            echo "#### Built vs committed catalogs"
+            echo '```'
+            cat "$RUNNER_TEMP/catalog-report.txt" 2>/dev/null || echo "not produced (build failed or skipped)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h /; docker buildx du 2>/dev/null | tail -n 3 || true
